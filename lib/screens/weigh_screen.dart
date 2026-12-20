@@ -1,10 +1,11 @@
-import 'dart:async';
-
 import 'package:flutter/material.dart';
-import 'package:flutter_blue_plus/flutter_blue_plus.dart';
 
-import 'product.dart';
-import 'weight_bar.dart';
+import '../models/product.dart';
+import 'cart_screen.dart';
+import '../services/bill_store.dart';
+import '../services/scale_service.dart';
+import '../utils/money.dart';
+import '../widgets/weight_bar.dart';
 
 class WeighScreen extends StatefulWidget {
   const WeighScreen({super.key});
@@ -14,10 +15,6 @@ class WeighScreen extends StatefulWidget {
 }
 
 class _WeighScreenState extends State<WeighScreen> {
-  double _grams = 0;
-  bool _isStable = false;
-  BluetoothCharacteristic? _weightChar;
-  StreamSubscription<List<int>>? _weightSub;
   String _filter = 'top';
 
   static const Map<String, String> _chips = {
@@ -39,46 +36,48 @@ class _WeighScreenState extends State<WeighScreen> {
   @override
   void initState() {
     super.initState();
-    _scan();
+    scale.addListener(_onScaleChanged);
+    bill.addListener(_onScaleChanged);
+    scale.connect();
   }
 
   @override
   void dispose() {
-    _weightSub?.cancel();
+    scale.removeListener(_onScaleChanged);
+    bill.removeListener(_onScaleChanged);
     super.dispose();
   }
 
-  // Moved here from the splash screen: same code, its real home.
-  Future<void> _scan() async {
-    await FlutterBluePlus.startScan(
-      withNames: ['ESP32-Scale'],
-      timeout: const Duration(seconds: 5),
-    );
-    await Future.delayed(const Duration(seconds: 5));
-    if (FlutterBluePlus.lastScanResults.isEmpty) {
-      return;
-    }
+  // The scale or the bill says "something changed" -> redraw this screen.
+  void _onScaleChanged() {
+    setState(() {});
+  }
 
-    final device = FlutterBluePlus.lastScanResults.first.device;
-    await device.connect(license: License.nonprofit);
-    final services = await device.discoverServices();
-    final service = services.firstWhere(
-      (s) => s.uuid == Guid('12345678-1234-1234-1234-1234567890ab'),
+  // Safety rule: a weighed item needs a stable weight above 10 g.
+  // Piece / bunch items are counted, not weighed, so they are always allowed.
+  bool _canAdd(Product p) {
+    if (!p.isWeighed) return true;
+    return scale.isStable && scale.grams >= 10;
+  }
+
+  void _addToBill(Product p) {
+    if (p.isWeighed) {
+      final grams = scale.grams; // capture the weight at the moment of the tap
+      bill.addWeighed(p, grams);
+      scale.tare(); // zero the scale for the next vegetable
+    } else {
+      bill.addPiece(p);
+    }
+    final added = bill.items.lastWhere((item) => item.name == p.name);
+    ScaffoldMessenger.of(context).hideCurrentSnackBar();
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(
+          'Added ${added.name} ${added.quantityLabel} — ${added.totalLabel}',
+        ),
+        duration: const Duration(seconds: 2),
+      ),
     );
-    final weightChar = service.characteristics.firstWhere(
-      (c) => c.uuid == Guid('abcd1234-5678-90ab-cdef-1234567890ab'),
-    );
-    await weightChar.setNotifyValue(true);
-    _weightSub = weightChar.lastValueStream.listen((bytes) {
-      final parts = String.fromCharCodes(bytes).split(',');
-      setState(() {
-        _grams = double.parse(parts[0]);
-        _isStable = parts[1] == '1';
-      });
-    });
-    setState(() {
-      _weightChar = weightChar;
-    });
   }
 
   @override
@@ -95,7 +94,7 @@ class _WeighScreenState extends State<WeighScreen> {
             child: Icon(
               Icons.circle,
               size: 12,
-              color: _weightChar != null
+              color: scale.isConnected
                   ? const Color(0xFF10B981)
                   : Colors.white38,
             ),
@@ -107,14 +106,59 @@ class _WeighScreenState extends State<WeighScreen> {
           Padding(
             padding: const EdgeInsets.all(16),
             child: WeightBar(
-              grams: _grams,
-              isStable: _isStable,
+              grams: scale.grams,
+              isStable: scale.isStable,
               onTare: () {
-                _weightChar?.write('t'.codeUnits);
+                scale.tare();
               },
             ),
           ),
-          if (!_isStable)
+          if (scale.error != null)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      scale.error!,
+                      style: const TextStyle(color: Color(0xFFB91C1C)),
+                    ),
+                  ),
+                  TextButton(
+                    onPressed: scale.connect,
+                    child: const Text('Retry'),
+                  ),
+                  TextButton(
+                    onPressed: scale.startDemo,
+                    child: const Text('Demo scale'),
+                  ),
+                ],
+              ),
+            ),
+          if (scale.isDemo)
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 16),
+              child: Row(
+                children: [
+                  const Text('Demo weight'),
+                  Expanded(
+                    child: Slider(
+                      value: scale.grams.clamp(0, 2000),
+                      min: 0,
+                      max: 2000,
+                      divisions: 400,
+                      label: '${scale.grams.round()} g',
+                      onChanged: (v) => scale.setDemoWeight(v),
+                    ),
+                  ),
+                  TextButton(
+                    onPressed: scale.stopDemo,
+                    child: const Text('Exit demo'),
+                  ),
+                ],
+              ),
+            ),
+          if (!scale.isStable)
             Container(
               margin: const EdgeInsets.fromLTRB(16, 0, 16, 12),
               padding: const EdgeInsets.all(12),
@@ -176,15 +220,9 @@ class _WeighScreenState extends State<WeighScreen> {
               itemBuilder: (context, index) {
                 final p = _visibleProducts[index];
                 return GestureDetector(
-                  onTap: _isStable
-                      ? () {
-                          ScaffoldMessenger.of(context).showSnackBar(
-                            SnackBar(content: Text('${p.name} selected')),
-                          );
-                        }
-                      : null,
+                  onTap: _canAdd(p) ? () => _addToBill(p) : null,
                   child: Opacity(
-                    opacity: _isStable ? 1.0 : 0.35,
+                    opacity: _canAdd(p) ? 1.0 : 0.35,
                     child: _tile(p),
                   ),
                 );
@@ -192,6 +230,56 @@ class _WeighScreenState extends State<WeighScreen> {
             ),
           ),
         ],
+      ),
+      bottomNavigationBar: _billBar(),
+    );
+  }
+
+  // Running total of the current bill, always visible at the bottom.
+  Widget _billBar() {
+    return SafeArea(
+      child: Container(
+        padding: const EdgeInsets.fromLTRB(16, 12, 16, 12),
+        decoration: const BoxDecoration(
+          color: Colors.white,
+          border: Border(top: BorderSide(color: Color(0xFFE2E8F0))),
+        ),
+        child: Row(
+          children: [
+            Expanded(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    '${bill.items.length} item(s)',
+                    style: const TextStyle(color: Color(0xFF64748B)),
+                  ),
+                  Text(
+                    formatRupees(bill.totalPaise),
+                    style: const TextStyle(
+                      fontFamily: 'monospace',
+                      fontSize: 24,
+                      fontWeight: FontWeight.w800,
+                      color: Color(0xFF0F172A),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            FilledButton(
+              onPressed: bill.items.isEmpty
+                  ? null
+                  : () => Navigator.of(context).push(
+                        MaterialPageRoute(builder: (_) => const CartScreen()),
+                      ),
+              style: FilledButton.styleFrom(
+                backgroundColor: const Color(0xFF064E3B),
+              ),
+              child: const Text('Pay / Bill →'),
+            ),
+          ],
+        ),
       ),
     );
   }

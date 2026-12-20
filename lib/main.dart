@@ -1,5 +1,5 @@
 import 'package:flutter/material.dart';
-import 'weigh_screen.dart';
+import 'screens/weigh_screen.dart';
 
 void main() {
   runApp(const SmartvegApp());

@@ -119,10 +119,11 @@ for BLE.
 
 | File | Purpose |
 |---|---|
-| `lib/weigh_screen.dart` | Weigh screen: BLE connection, live weight, tile grid, stability gate |
-| `lib/weight_bar.dart` | Weight panel widget (reading, badge, tare button) |
-| `lib/product.dart` | Product model and the product list |
-| `lib/splash_screen.dart` | Opening screen |
+| `lib/screens/weigh_screen.dart` | Weigh screen: live weight, tile grid, stability gate |
+| `lib/services/scale_service.dart` | Shared BLE connection to the scale: weight, stable flag, tare |
+| `lib/widgets/weight_bar.dart` | Weight panel widget (reading, badge, tare button) |
+| `lib/models/product.dart` | Product model and the product list |
+| `lib/screens/splash_screen.dart` | Opening screen |
 
 ## Project status
 

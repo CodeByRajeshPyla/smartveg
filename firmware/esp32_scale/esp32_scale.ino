@@ -1,340 +1,161 @@
+// SmartVeg scale: load cell + HX711 + 16x2 I2C LCD + BLE
+// Wiring: HX711 VCC->3V3, GND->GND, DT->D19, SCK->D18
+//         Load cell Red->E+, Black->E-, Green->A+, White->A-
+//         LCD VCC->VN (top, next to GND = 5V), GND->GND, SDA->D21, SCL->D22
+// Serial Monitor 115200: t = tare, c250 = calibrate with 250 g on the pan
+
 #include "HX711.h"
 #include <BLEDevice.h>
 #include <BLEServer.h>
-#include <BLEUtils.h>
 #include <BLE2902.h>
 #include <Wire.h>
 #include <LiquidCrystal_I2C.h>
 
-#define DT_PIN  26
-#define SCK_PIN 25
-
+#define DT_PIN  19
+#define SCK_PIN 18
 #define SDA_PIN 21
 #define SCL_PIN 22
+#define LCD_ADDRESS 0x27
+
+LiquidCrystal_I2C lcd(LCD_ADDRESS, 16, 2);
+#define CALIBRATION_FACTOR 99.46  // measured 2026-12-19 with c250 (250 g on the pan)
 
 #define SERVICE_UUID        "12345678-1234-1234-1234-1234567890ab"
 #define CHARACTERISTIC_UUID "abcd1234-5678-90ab-cdef-1234567890ab"
 
 HX711 scale;
-LiquidCrystal_I2C lcd(0x27, 16, 2);
+BLECharacteristic *weightChar;
+bool phoneConnected = false;
+volatile bool tareRequested = false;   // set by the phone, done in loop()
 
-float lastReadings[5] = {0, 0, 0, 0, 0};
-int readIndex = 0;
+float last5[5] = {0, 0, 0, 0, 0};
+int idx = 0;
 
-BLECharacteristic *weightCharacteristic;
-bool deviceConnected = false;
-
-// Set by the BLE task when the phone writes "t"; the tare itself runs in loop()
-volatile bool tareRequested = false;
-
-
-// ================= BLE CALLBACKS =================
-
-class MyServerCallbacks : public BLEServerCallbacks {
-
-  void onConnect(BLEServer* server) {
-    deviceConnected = true;
-    Serial.println(">>> Phone connected");
-  }
-
-  void onDisconnect(BLEServer* server) {
-    deviceConnected = false;
-    Serial.println(">>> Phone disconnected");
-
-    BLEDevice::startAdvertising();
-  }
+class ServerCallbacks : public BLEServerCallbacks {
+  void onConnect(BLEServer *s) { phoneConnected = true; Serial.println(">>> Phone connected"); }
+  void onDisconnect(BLEServer *s) { phoneConnected = false; BLEDevice::startAdvertising(); }
 };
 
-
-// Called by the BLE library whenever the phone writes to the characteristic
 class TareCallbacks : public BLECharacteristicCallbacks {
-
   void onWrite(BLECharacteristic *c) {
-    String v = c->getValue().c_str();
-
-    if (v == "t") {
-      tareRequested = true;
-    }
+    if (String(c->getValue().c_str()) == "t") tareRequested = true;
   }
 };
 
-
-// ================= STABILITY CHECK =================
-
+// Stable = the last 5 readings are within 5 g of each other
 bool isStable() {
-
-  float highest = lastReadings[0];
-  float lowest = lastReadings[0];
-
+  float hi = last5[0], lo = last5[0];
   for (int i = 1; i < 5; i++) {
-
-    if (lastReadings[i] > highest)
-      highest = lastReadings[i];
-
-    if (lastReadings[i] < lowest)
-      lowest = lastReadings[i];
+    hi = max(hi, last5[i]);
+    lo = min(lo, last5[i]);
   }
-
-  return (highest - lowest < 5.0);
+  return hi - lo < 5.0;
 }
 
-
-// ================= I2C SCANNER =================
-
-void scanI2C() {
-
-  Serial.println("Scanning I2C...");
-
-  byte count = 0;
-
-  for (byte addr = 1; addr < 127; addr++) {
-
-    Wire.beginTransmission(addr);
-
-    if (Wire.endTransmission() == 0) {
-
-      Serial.print(">>> Found I2C device at 0x");
-      Serial.println(addr, HEX);
-
-      count++;
-    }
-  }
-
-  if (count == 0) {
-    Serial.println(">>> No I2C devices found - check wiring");
-  }
+void doTare() {
+  scale.tare(20);
+  for (int i = 0; i < 5; i++) last5[i] = 0;
+  Serial.println(">>> TARED");
 }
 
-
-// ================= SETUP =================
+// Line 2 of the LCD: "0.256 kg OK" or "0.256 kg .."
+void showWeight(float grams, bool stable) {
+  lcd.setCursor(0, 1);
+  lcd.print(grams / 1000.0, 3);
+  lcd.print(" kg ");
+  lcd.print(stable ? "OK " : ".. ");
+  lcd.print("    ");   // clear leftover characters from a longer number
+}
 
 void setup() {
-
   Serial.begin(115200);
+  Serial.println(">>> SmartVeg firmware v4 (commands: t = tare, c250 = calibrate)");
 
-  // =================================================
-  // HX711
-  // =================================================
-
-  scale.begin(DT_PIN, SCK_PIN);
-
-  Serial.println("Starting HX711...");
-
-  delay(1000);
-
-  // Calibration factor
-  scale.set_scale(101.16);
-
-  Serial.println("Taring scale...");
-  Serial.println("IMPORTANT: Keep the scale EMPTY");
-
-  delay(1000);
-
-  // Take 20 readings for better zero
-  scale.tare(20);
-
-  Serial.println(">>> Scale zeroed");
-
-  // Check zero
-  float zeroCheck = scale.get_units(10);
-
-  Serial.print("Zero check: ");
-  Serial.print(zeroCheck, 1);
-  Serial.println(" grams");
-
-
-  // =================================================
-  // I2C
-  // =================================================
-
+  // LCD first, so the screen shows what is happening even if the HX711 has a problem
   Wire.begin(SDA_PIN, SCL_PIN);
-
-  scanI2C();
-
-
-  // =================================================
-  // LCD
-  // =================================================
-
   lcd.init();
-
   lcd.backlight();
-
   lcd.setCursor(0, 0);
   lcd.print("SmartVeg Scale");
-
   lcd.setCursor(0, 1);
   lcd.print("Starting...");
 
-  delay(1500);
+  scale.begin(DT_PIN, SCK_PIN);
+  while (!scale.wait_ready_timeout(1000)) {
+    Serial.println(">>> HX711 not found - check wires");
+    lcd.setCursor(0, 1);
+    lcd.print("HX711 error     ");
+  }
+  scale.set_scale(CALIBRATION_FACTOR);
+  lcd.setCursor(0, 1);
+  lcd.print("Keep pan empty  ");
+  delay(3000);   // let the HX711 and load cell settle after power-on before zeroing
+  doTare();
 
   lcd.clear();
-
-
-  // =================================================
-  // BLE
-  // =================================================
+  lcd.setCursor(0, 0);
+  lcd.print("Weight:");
 
   BLEDevice::init("ESP32-Scale");
-
   BLEServer *server = BLEDevice::createServer();
-
-  server->setCallbacks(new MyServerCallbacks());
-
-  BLEService *service =
-    server->createService(SERVICE_UUID);
-
-  // READ + NOTIFY: phone receives the weight
-  // WRITE: phone sends "t" to tare
-  weightCharacteristic =
-    service->createCharacteristic(
-      CHARACTERISTIC_UUID,
-      BLECharacteristic::PROPERTY_READ |
-      BLECharacteristic::PROPERTY_NOTIFY |
-      BLECharacteristic::PROPERTY_WRITE
-    );
-
-  weightCharacteristic->addDescriptor(
-    new BLE2902()
-  );
-
-  weightCharacteristic->setCallbacks(new TareCallbacks());
-
+  server->setCallbacks(new ServerCallbacks());
+  BLEService *service = server->createService(SERVICE_UUID);
+  weightChar = service->createCharacteristic(
+    CHARACTERISTIC_UUID,
+    BLECharacteristic::PROPERTY_READ |
+    BLECharacteristic::PROPERTY_NOTIFY |
+    BLECharacteristic::PROPERTY_WRITE);
+  weightChar->addDescriptor(new BLE2902());
+  weightChar->setCallbacks(new TareCallbacks());
   service->start();
-
-  BLEAdvertising *advertising =
-    BLEDevice::getAdvertising();
-
-  advertising->addServiceUUID(SERVICE_UUID);
-
-  advertising->start();
-
-
-  Serial.println("================================");
-  Serial.println("Scale + BLE + LCD ready");
-  Serial.println("================================");
+  BLEDevice::getAdvertising()->addServiceUUID(SERVICE_UUID);
+  BLEDevice::startAdvertising();
+  Serial.println(">>> Scale + BLE ready");
 }
 
-
-// ================= LOOP =================
-
 void loop() {
-
-  // =================================================
-  // TARE
-  // 't' from the Serial Monitor, or 't' written by the phone over BLE
-  // =================================================
-
-  bool doTare = tareRequested;
-
-  if (Serial.available() > 0 && Serial.read() == 't') {
-    doTare = true;
+  // Serial commands:  t = tare     c250 = calibrate with a 250 g weight on the pan
+  if (Serial.available()) {
+    String cmd = Serial.readStringUntil('\n');
+    cmd.trim();
+    if (cmd == "t") {
+      tareRequested = true;
+    } else if (cmd.startsWith("c")) {
+      float known = cmd.substring(1).toFloat();
+      if (known > 0) {
+        float factor = scale.get_value(20) / known;   // raw counts per gram
+        scale.set_scale(factor);
+        for (int i = 0; i < 5; i++) last5[i] = known;
+        Serial.print(">>> New factor: ");
+        Serial.println(factor, 2);
+        Serial.println(">>> Write this number into CALIBRATION_FACTOR");
+      }
+    }
   }
-
-  if (doTare) {
+  if (tareRequested) {
     tareRequested = false;
-
-    Serial.println(">>> Taring...");
-
-    scale.tare(20);
-
-    Serial.println(">>> TARED");
-
-    // Reset stability readings
-    for (int i = 0; i < 5; i++) {
-      lastReadings[i] = 0;
-    }
-
-    readIndex = 0;
+    doTare();
   }
 
-
-  // =================================================
-  // READ WEIGHT
-  // =================================================
-
-  if (scale.is_ready()) {
-
-    // Read weight in grams
-    float grams = scale.get_units(5);
-
-
-    // Remove tiny negative values
-    if (grams < 0 && grams > -5) {
-      grams = 0;
-    }
-
-
-    // If very close to zero, display zero
-    if (abs(grams) < 2) {
-      grams = 0;
-    }
-
-
-    // Store reading
-    lastReadings[readIndex] = grams;
-
-    readIndex++;
-
-    if (readIndex >= 5) {
-      readIndex = 0;
-    }
-
-
-    // Stability
-    bool stable = isStable();
-
-
-    // Convert grams to kg
-    float kg = grams / 1000.0;
-
-
-    // =================================================
-    // LCD DISPLAY
-    // =================================================
-
-    lcd.setCursor(0, 0);
-    lcd.print("Weight:         ");
-
-    lcd.setCursor(0, 1);
-
-    lcd.print(kg, 3);
-    lcd.print(" kg ");
-
-    if (stable) {
-      lcd.print("OK ");
-    }
-    else {
-      lcd.print(".. ");
-    }
-
-
-    // =================================================
-    // BLE
-    // =================================================
-
-    String payload =
-      String(grams, 1) +
-      "," +
-      (stable ? "1" : "0");
-
-    if (deviceConnected) {
-
-      weightCharacteristic->setValue(
-        payload.c_str()
-      );
-
-      weightCharacteristic->notify();
-    }
-
-
-    // =================================================
-    // SERIAL MONITOR
-    // =================================================
-
-    Serial.println(payload);
+  if (!scale.wait_ready_timeout(500)) {
+    Serial.println(">>> HX711 not ready - loose wire?");
+    return;
   }
 
+  float grams = scale.get_units(5);
+  if (abs(grams) < 2) grams = 0;   // empty pan shows 0, no flicker
 
+  last5[idx] = grams;
+  idx = (idx + 1) % 5;
+
+  bool stable = isStable();
+  showWeight(grams, stable);
+
+  String payload = String(grams, 1) + "," + (stable ? "1" : "0");
+  if (phoneConnected) {
+    weightChar->setValue(payload.c_str());
+    weightChar->notify();
+  }
+  Serial.println(payload);
   delay(200);
 }
